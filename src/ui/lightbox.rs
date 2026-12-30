@@ -54,6 +54,7 @@ const ZOOM_MAX: f64 = 3.0;
 const WHEEL_FACTOR: f64 = 1.15;
 const BUTTON_FACTOR: f64 = 1.25;
 const FILMSTRIP_WINDOW: usize = 15;
+const DRAG_THRESHOLD: f64 = 6.0;
 
 /// Tính lát cắt cửa sổ trượt `[start..end)` tối đa `window` mục căn giữa quanh `index`.
 pub(crate) fn filmstrip_window(total: usize, index: usize, window: usize) -> (usize, usize) {
@@ -77,6 +78,11 @@ pub(crate) fn filmstrip_window(total: usize, index: usize, window: usize) -> (us
 fn clamp_lb_zoom(next: f64) -> f64 {
     let rounded = (next * 100.0).round() / 100.0;
     rounded.clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// Chỉ nhận cú bấm bắt đầu trên nền và không vượt ngưỡng kéo ảnh.
+fn is_backdrop_click(down: Option<(f64, f64)>, up: (f64, f64), dragged: bool) -> bool {
+    !dragged && down.is_some_and(|(x, y)| (up.0 - x).abs() + (up.1 - y).abs() <= DRAG_THRESHOLD)
 }
 
 fn request_lb_image(
@@ -619,6 +625,23 @@ impl LightboxView {
         .detach();
     }
 
+    /// Esc và bấm nền bỏ từng lớp trước khi thoát trình xem.
+    fn dismiss_or_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ocr_popup.is_open() {
+            self.close_ocr_popup();
+            window.focus(&self.focus_handle, cx);
+        } else if self.video_fullscreen {
+            self.video_fullscreen = false;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        } else if !self.dismiss_overlays_quick(cx) {
+            self.close(cx);
+            return;
+        }
+        cx.notify();
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         // Chỉ xoá nháp khi chính lightbox đang mở khung trả lời; reply đặt ở khung
         // chính (chưa mở trong lightbox) không bị đụng vào khi đóng ảnh.
@@ -666,7 +689,6 @@ impl LightboxView {
     }
 
     /// Bấm ra ngoài để bỏ nhanh từng lớp overlay (picker → huỷ reply → tắt panel ghim).
-    /// Lightbox vẫn mở — chỉ nút X cửa sổ hoặc Esc mới đóng hẳn.
     fn dismiss_overlays_quick(&mut self, cx: &mut Context<Self>) -> bool {
         if self.store.read(cx).sticker_open {
             self.store.update(cx, |s, cx| {
@@ -1049,20 +1071,7 @@ impl LightboxView {
         match key {
             "escape" => {
                 cx.stop_propagation();
-                if self.ocr_popup.is_open() {
-                    // Esc đóng CHỈ popup OCR, không đóng Lightbox.
-                    self.close_ocr_popup();
-                    window.focus(&self.focus_handle, cx);
-                    cx.notify();
-                } else if self.video_fullscreen {
-                    self.video_fullscreen = false;
-                    if window.is_fullscreen() {
-                        window.toggle_fullscreen();
-                    }
-                    cx.notify();
-                } else {
-                    self.close(cx);
-                }
+                self.dismiss_or_close(window, cx);
             }
             "f" | "F" => {
                 if !self.video_url.is_empty() {
@@ -1164,7 +1173,13 @@ fn lb_tool_btn(
         .justify_center()
         .gap(px(5.0))
         .cursor_pointer()
-        .hover(|s| s.bg(hexa(0xffffff, 0.20)))
+        .hover(move |s| {
+            if kind == IconKind::Close {
+                s.bg(hex(0xd13843)).border_color(hex(0xe24751))
+            } else {
+                s.bg(hexa(0xffffff, 0.20))
+            }
+        })
         .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
@@ -1236,6 +1251,7 @@ impl Render for LightboxView {
             self.pan_x = 0.0;
             self.pan_y = 0.0;
             self.pan_drag = None;
+            self.backdrop_down_pos = None;
             self.related.clear();
             self.related_for.clear();
             self.related_loading = false;
@@ -1459,11 +1475,16 @@ impl Render for LightboxView {
                     },
                 ));
             }
-        }
 
-        // Các thao tác còn lại (sao chép/lưu cloud/tải xuống/mở ngoài/trả lời) nằm ở
-        // menu chuột phải trên ảnh và dock cảm xúc. Không có nút X trong cửa sổ vì
-        // titlebar hệ điều hành đã có nút đóng; Esc và click nền vẫn đóng được.
+            let view_close = cx.entity().clone();
+            tools = tools.child(lb_tool_btn(
+                "lb-close",
+                t(lang, "Đóng (Esc)", "Close (Esc)"),
+                IconKind::Close,
+                None,
+                move |_, cx| view_close.update(cx, |this, cx| this.close(cx)),
+            ));
+        }
 
         let counter_text = if multi {
             format!("{} / {}", index + 1, total)
@@ -2220,6 +2241,10 @@ impl Render for LightboxView {
                                     this.down_on_media = true;
                                 }),
                             )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| this.backdrop_down_pos = None),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 if !this.drag_moved {
@@ -2256,6 +2281,9 @@ impl Render for LightboxView {
                     .into_any_element()
             } else {
                 div()
+                    .id("lb-photo-loading")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .w(px(280.0))
                     .h(px(190.0))
                     .rounded(px(14.0))
@@ -2348,6 +2376,7 @@ impl Render for LightboxView {
                 } else {
                     1.0 / WHEEL_FACTOR
                 };
+                this.backdrop_down_pos = None;
                 this.zoom_by(factor, cx);
             }))
             .on_mouse_down(
@@ -2358,11 +2387,7 @@ impl Render for LightboxView {
                     let on_media = std::mem::take(&mut this.down_on_media);
                     let mx = logical(ev.position.x) as f64;
                     let my = logical(ev.position.y) as f64;
-                    this.backdrop_down_pos = if !on_media && this.zoom <= 1.01 {
-                        Some((mx, my))
-                    } else {
-                        None
-                    };
+                    this.backdrop_down_pos = (!on_media && !is_video).then_some((mx, my));
                     if ev.click_count >= 2 {
                         this.backdrop_down_pos = None;
                         if this.zoom > 1.05 {
@@ -2379,23 +2404,26 @@ impl Render for LightboxView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
-                let Some((sx, sy, tx0, ty0)) = this.pan_drag else {
-                    return;
-                };
-                // Chỉ di chuyển khi người dùng ĐANG GIỮ chuột trái — thả chuột ở bất kỳ đâu là dừng ngay.
                 if ev.pressed_button != Some(MouseButton::Left) {
-                    this.pan_drag = None;
-                    cx.notify();
+                    if this.pan_drag.take().is_some() {
+                        cx.notify();
+                    }
                     return;
                 }
-                let mx = logical(ev.position.x) as f64;
-                let my = logical(ev.position.y) as f64;
-                if (mx - sx).abs() + (my - sy).abs() > 6.0 {
-                    this.drag_moved = true;
+                // Theo dõi cả thao tác kéo trên nền khi ảnh chưa được phóng to.
+                let start = this
+                    .pan_drag
+                    .map(|(sx, sy, _, _)| (sx, sy))
+                    .or(this.backdrop_down_pos);
+                let Some((sx, sy)) = start else { return };
+                let dx = logical(ev.position.x) as f64 - sx;
+                let dy = logical(ev.position.y) as f64 - sy;
+                this.drag_moved |= dx.abs() + dy.abs() > DRAG_THRESHOLD;
+                if let Some((_, _, tx0, ty0)) = this.pan_drag {
+                    this.pan_x = m::clamp_pan(tx0 + dx);
+                    this.pan_y = m::clamp_pan(ty0 + dy);
+                    cx.notify();
                 }
-                this.pan_x = m::clamp_pan(tx0 + (mx - sx));
-                this.pan_y = m::clamp_pan(ty0 + (my - sy));
-                cx.notify();
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2418,28 +2446,12 @@ impl Render for LightboxView {
             .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
                 let down = this.backdrop_down_pos.take();
-                let moved = this.drag_moved;
-                this.drag_moved = false;
-                // Click nền không đóng lightbox (tránh nhầm thao tác); chỉ đóng bằng
-                // nút X cửa sổ hoặc Esc. Video fullscreen thì click để thoát fullscreen.
-                // Còn lại: bấm ra ngoài (click sạch, không kéo pan) bỏ nhanh overlay
-                // như nút Bỏ — picker → huỷ reply → tắt panel ghim.
-                if this.video_fullscreen {
-                    this.video_fullscreen = false;
-                    if window.is_fullscreen() {
-                        window.toggle_fullscreen();
-                    }
-                    cx.notify();
-                    return;
-                }
-                let clean = !moved
-                    && (down.is_none()
-                        || down.is_some_and(|(x0, y0)| {
-                            let x1 = logical(ev.position().x) as f64;
-                            let y1 = logical(ev.position().y) as f64;
-                            (x1 - x0).abs() <= 6.0 && (y1 - y0).abs() <= 6.0
-                        }));
-                if clean && this.dismiss_overlays_quick(cx) {
+                let moved = std::mem::take(&mut this.drag_moved);
+                let pos = ev.position();
+                let up = (logical(pos.x) as f64, logical(pos.y) as f64);
+                if this.video_fullscreen || is_backdrop_click(down, up, moved) {
+                    this.dismiss_or_close(window, cx);
+                } else if !moved && this.dismiss_overlays_quick(cx) {
                     cx.notify();
                 }
             }))
@@ -3824,24 +3836,7 @@ impl Render for LightboxView {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     cx.stop_propagation();
                     window.prevent_default();
-                    if this.ocr_popup.is_open() {
-                        // Esc đóng CHỈ popup OCR trước, không đóng Lightbox.
-                        this.close_ocr_popup();
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    } else if this.video_fullscreen {
-                        this.video_fullscreen = false;
-                        if window.is_fullscreen() {
-                            window.toggle_fullscreen();
-                        }
-                        cx.notify();
-                    } else if this.dismiss_overlays_quick(cx) {
-                        // Esc đóng từng lớp overlay (picker sticker/cảm xúc → huỷ reply
-                        // → tắt panel ghim) trước khi đóng hẳn lightbox.
-                        cx.notify();
-                    } else {
-                        this.close(cx);
-                    }
+                    this.dismiss_or_close(window, cx);
                 }
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3891,7 +3886,6 @@ impl Render for LightboxView {
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                // Chỉ nút X cửa sổ hoặc Esc mới đóng lightbox.
                 if this.video_fullscreen {
                     this.video_fullscreen = false;
                     if window.is_fullscreen() {
@@ -4001,7 +3995,18 @@ pub fn render_lightbox(view: &Entity<LightboxView>) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_lb_zoom, filmstrip_window};
+    use super::{clamp_lb_zoom, filmstrip_window, is_backdrop_click};
+
+    #[test]
+    fn backdrop_click_requires_a_press_on_the_background_and_no_drag() {
+        let down = Some((100.0, 200.0));
+        assert!(is_backdrop_click(down, (100.0, 200.0), false));
+        assert!(is_backdrop_click(down, (102.0, 199.0), false));
+        assert!(!is_backdrop_click(None, (100.0, 200.0), false));
+        assert!(!is_backdrop_click(down, (104.0, 204.0), false));
+        // Kéo rồi quay về điểm ban đầu vẫn không được đóng ảnh.
+        assert!(!is_backdrop_click(down, (100.0, 200.0), true));
+    }
 
     #[test]
     fn filmstrip_window_centers_and_clamps_smoothly() {
